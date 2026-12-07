@@ -1,7 +1,7 @@
 const fs = require("fs");
+const { setTimeout: wait } = require("node:timers/promises");
 const { connectToVoice } = require("../services/voicePipeline");
 const { sendVoiceChat } = require("../services/discordSender");
-const { sleep } = require("../utils/parsers");
 const logger = require("./logger");
 const resolveEnvPath = require("../config/resolveEnvPath");
 
@@ -30,134 +30,117 @@ function saveToEnv(accIndex, baseKey, newValue) {
 }
 
 async function startAccount(client, acc) {
-  let isReconnecting = false;
-  let isManualDisconnect = false;
-  let musicTimer = null;
+  let connectionController = null;
+  let musicController = null;
   let currentConnection = null;
-  let watchdogTimer = null; // Khai báo thêm timer cho Watchdog
 
-  const clearMusicTimer = () => {
-    if (musicTimer) {
-      clearTimeout(musicTimer);
-      musicTimer = null;
+  const stopMusicLoop = () => {
+    musicController?.abort();
+    musicController = null;
+  };
+
+  const startMusicLoop = async (joinFirst = false) => {
+    stopMusicLoop();
+    if (!acc.sendChat || !currentConnection) return;
+
+    musicController = new AbortController();
+    const { signal } = musicController;
+    const channelId = acc.voiceChannelId;
+    const options = { signal };
+
+    try {
+      if (joinFirst) {
+        await wait(3000, undefined, options);
+        await sendVoiceChat(client, channelId, "m!join", signal);
+        await wait(3000, undefined, options);
+      }
+
+      while (!signal.aborted) {
+        await sendVoiceChat(client, channelId, "m!leave", signal);
+        await wait(5000, undefined, options);
+        await sendVoiceChat(client, channelId, `m!p ${acc.playlist}`, signal);
+        await wait(5000, undefined, options);
+        await sendVoiceChat(client, channelId, "m!lq", signal);
+        await wait(acc.intervalMs, undefined, options);
+      }
+    } catch (err) {
+      if (!signal.aborted) {
+        logger(`[MUSIC ERROR] ${client.user.tag}: ${err.message}`);
+      }
     }
   };
 
-  const destroyCurrentConnection = () => {
+  const stopVoice = () => {
+    connectionController?.abort();
+    connectionController = null;
+    stopMusicLoop();
+
+    const connection = currentConnection;
+    currentConnection = null;
     try {
-      if (currentConnection && typeof currentConnection.destroy === "function") {
-        currentConnection.destroy();
+      connection?.destroy();
+    } catch (err) {
+      logger(`[DESTROY CONNECTION ERROR] ${client.user.tag}: ${err.message}`);
+    }
+  };
+
+  const restartVoice = async (delay, joinMusic = false) => {
+    stopVoice();
+    const controller = new AbortController();
+    const { signal } = controller;
+    connectionController = controller;
+
+    try {
+      while (!signal.aborted) {
+        if (delay > 0) await wait(delay, undefined, { signal });
+
+        try {
+          const connection = await connectToVoice(client, acc, signal);
+          if (signal.aborted) {
+            connection.destroy();
+            return;
+          }
+
+          currentConnection = connection;
+          startMusicLoop(joinMusic);
+          return connection;
+        } catch (err) {
+          if (signal.aborted) return;
+          logger(`[VOICE RETRY] ${client.user.tag}: ${err.message}. Retrying in 10s...`);
+          delay = 10000;
+        }
       }
     } catch (err) {
-      logger(`[DESTROY CONNECTION ERROR] ${client.user?.tag}: ${err.message}`);
+      if (!signal.aborted) throw err;
     } finally {
-      currentConnection = null;
-    }
-  };
-
-  const runMusicCommands = async () => {
-    if (!acc.sendChat) return;
-
-    try {
-      await sendVoiceChat(client, acc.voiceChannelId, "m!leave");
-      await sleep(5000);
-      await sendVoiceChat(client, acc.voiceChannelId, `m!p ${acc.playlist}`);
-      await sleep(5000);
-      await sendVoiceChat(client, acc.voiceChannelId, "m!lq");
-    } catch (err) {
-      logger(`[MUSIC ERROR] ${client.user.tag}: ${err.message}`);
-    }
-  };
-
-  const scheduleMusicLoop = () => {
-    if (!acc.sendChat) return;
-
-    clearMusicTimer();
-
-    musicTimer = setTimeout(async () => {
-      try {
-        await runMusicCommands();
-      } catch (err) {
-        logger(`[MUSIC LOOP ERROR] ${client.user.tag}: ${err.message}`);
-      } finally {
-        scheduleMusicLoop();
+      if (connectionController === controller) {
+        connectionController = null;
       }
-    }, acc.intervalMs);
-  };
-
-  const bootstrapMusicLoop = async () => {
-    if (!acc.sendChat) return;
-    await runMusicCommands();
-    scheduleMusicLoop();
+    }
   };
 
   const handleReconnect = async () => {
-    if (isReconnecting || isManualDisconnect) return;
-    isReconnecting = true;
-
-    clearMusicTimer();
-    destroyCurrentConnection();
-
+    if (!acc.voiceEnabled || connectionController) return;
     logger(`[${client.user.tag}] Voice disconnected. Reconnecting in 10s...`);
-
-    while (true) {
-      try {
-        await sleep(10000);
-
-        currentConnection = await connectToVoice(client, acc);
-
-        logger(`[${client.user.tag}] Reconnected successfully.`);
-
-        if (acc.sendChat) {
-          await bootstrapMusicLoop();
-        }
-
-        break;
-      } catch (err) {
-        logger(`[RECONNECT FAILED] ${client.user.tag}: ${err.message}`);
-      }
-    }
-
-    isReconnecting = false;
+    await restartVoice(10000);
   };
 
-  try {
-    currentConnection = await connectToVoice(client, acc);
-
-    if (acc.sendChat) {
-      await bootstrapMusicLoop();
-    }
-  } catch (err) {
-    logger(`[INITIAL START FAILED] ${client.user.tag}: ${err.message}`);
-    await handleReconnect();
-  }
-
-  // ==========================================
-  // WATCHDOG: GIÁM SÁT KẾT NỐI MỖI 2 PHÚT
-  // ==========================================
-  watchdogTimer = setInterval(async () => {
+  setInterval(async () => {
     try {
       const guild = client.guilds.cache.get(acc.guildId);
-      if (!guild) return;
-
-      const botMember = guild.members.cache.get(client.user.id);
-      
-      // Kiểm tra nếu Bot không ở trong kênh voice VÀ không trong quá trình chủ động ngắt/kết nối lại
-      if (!botMember?.voice.channelId && !isReconnecting && !isManualDisconnect) {
-        logger(`[WATCHDOG - ${client.user.tag}] Phát hiện bot kẹt/rớt Voice! Đang tự động kích hoạt reconnect...`);
+      if (guild && !guild.voiceStates.cache.get(client.user.id)?.channelId) {
         await handleReconnect();
       }
     } catch (err) {
       logger(`[WATCHDOG ERROR - ${client.user.tag}] ${err.message}`);
     }
-  }, 120000); // 120000ms = 2 phút
+  }, 120000);
 
   client.on("voiceStateUpdate", async (oldState, newState) => {
     try {
-      if (!oldState?.guild?.id || oldState.guild.id !== acc.guildId) return;
-      if (!oldState?.member?.id || oldState.member.id !== client.user.id) return;
+      if (newState.guild.id !== acc.guildId || newState.id !== client.user.id) return;
 
-      if (!newState.channelId) {
+      if (oldState.channelId && !newState.channelId) {
         await handleReconnect();
       } else if (oldState.channelId !== newState.channelId) {
         logger(
@@ -179,20 +162,24 @@ async function startAccount(client, acc) {
 
       if (command === "!menu") {
         const statusMusic = acc.sendChat ? "🟢 **BẬT**" : "🔴 **TẮT**";
+        let statusVoice = "🔴 **Đã dừng**";
+        if (acc.voiceEnabled) {
+          statusVoice = currentConnection ? "🟢 **Đang treo**" : "🔄 **Đang kết nối**";
+        }
 
         const menuText =
           `**━━━ 🎛️ MENU BOT TREO JOCKIE 🎛️ ━━━**\n` +
           `👤 **Tài khoản:** \`${client.user.username}\`\n\n` +
           `📊 **TRẠNG THÁI HIỆN TẠI:**\n` +
           `> 📻 **Auto Music:** ${statusMusic}\n` +
-          `> 🔊 **Kênh Voice:** <#${acc.voiceChannelId}>\n` +
+          `> 🔊 **Voice:** ${statusVoice} · <#${acc.voiceChannelId}>\n` +
           `> 🎶 **Playlist:** \`${acc.playlist}\`\n\n` +
           `🛠️ **DANH SÁCH LỆNH:**\n` +
-          `\`!music on\` / \`off\` ➔ Bật/tắt vòng lặp nhạc\n` +
-          `\`!channel <ID_KÊNH>\` ➔ Đổi channel treo (sẽ tự động gọi bot Jockie theo nếu Auto Music đang BẬT)\n` +
-          `\`!playlist <Link>\` ➔ Đổi playlist mới\n` +
-          `\`!reconnect\` ➔ Reconnect lại Voice channel\n` +
-          `⚠️ **Lưu ý**: *Nếu muốn bật/tắt Auto Music thì sử dụng lệnh trước khi đổi channel treo để tránh lỗi treo.*`;
+          "\`!music on\` / \`!music off\` ➔ Bật/tắt vòng lặp nhạc\n" +
+          "\`!channel <ID_KÊNH>\` ➔ Đổi kênh treo\n" +
+          "\`!playlist <Link>\` ➔ Đổi playlist mới\n" +
+          "\`!stop\` ➔ Dừng treo và rời kênh voice\n" +
+          "\`!reconnect\` ➔ Vào lại kênh voice và gửi lại lệnh Jockie nếu Auto Music đang bật";
 
         await message.reply(menuText).catch(() => {});
       }
@@ -207,7 +194,7 @@ async function startAccount(client, acc) {
 
           acc.sendChat = true;
           saveToEnv(acc.index, "SEND_CHAT", "ON");
-          await bootstrapMusicLoop();
+          startMusicLoop();
           await message.reply("🟢 Đã **BẬT** tự động gửi lệnh phát nhạc.").catch(() => {});
         }
 
@@ -218,7 +205,7 @@ async function startAccount(client, acc) {
 
           acc.sendChat = false;
           saveToEnv(acc.index, "SEND_CHAT", "OFF");
-          clearMusicTimer();
+          stopMusicLoop();
           await message.reply("🔴 Đã **TẮT** tự động gửi lệnh phát nhạc.").catch(() => {});
         }
       }
@@ -228,86 +215,65 @@ async function startAccount(client, acc) {
 
         if (!newChannelId || isNaN(newChannelId)) {
           return message
-            .reply("⚠️ Lỗi: ID kênh không hợp lệ. VD: `!channel 12345...`")
+            .reply("⚠️ Lỗi: ID kênh không hợp lệ. VD: \`!channel 12345...\`")
             .catch(() => {});
         }
 
         acc.voiceChannelId = newChannelId;
         saveToEnv(acc.index, "VOICE_CHANNEL_ID", newChannelId);
 
-        await message.reply(`🔄 Đang chuyển sang kênh: <#${newChannelId}>.`).catch(() => {});
-
-        clearMusicTimer();
-
-        try {
-          isManualDisconnect = true;
-
-          destroyCurrentConnection();
-          await sleep(2000);
-
-          currentConnection = await connectToVoice(client, acc);
-
-          isManualDisconnect = false;
-
-          if (acc.sendChat) {
-            await sleep(3000);
-            await sendVoiceChat(client, acc.voiceChannelId, "m!join");
-            await sleep(3000);
-            await bootstrapMusicLoop();
-          }
-        } catch (err) {
-          isManualDisconnect = false;
-          logger(`[CHANNEL ERROR] ${err.message}`);
-          await handleReconnect();
+        if (!acc.voiceEnabled) {
+          return message.reply(`🔊 Đã lưu kênh <#${newChannelId}>. Gõ \`!reconnect\` để treo lại.`).catch(() => {});
         }
+
+        const reply = message.reply(`🔄 Đang chuyển sang kênh: <#${newChannelId}>.`).catch(() => {});
+        await restartVoice(2000, true);
+        await reply;
       }
 
       else if (command === "!playlist") {
         const newPlaylist = args.join(" ");
-
         if (!newPlaylist) {
           return message
-            .reply("⚠️ Lỗi: Bạn chưa nhập link playlist. VD: `!playlist https://...`")
+            .reply("⚠️ Lỗi: Bạn chưa nhập link playlist. VD: \`!playlist https://...\`")
             .catch(() => {});
         }
 
         acc.playlist = newPlaylist;
         saveToEnv(acc.index, "PLAYLIST", newPlaylist);
-
+        startMusicLoop();
         await message.reply(`🎵 Đã đổi playlist thành: \`${newPlaylist}\`.`).catch(() => {});
-
-        if (acc.sendChat) {
-          clearMusicTimer();
-          await bootstrapMusicLoop();
-        }
       }
+
+      else if (command === "!stop") {
+        acc.voiceEnabled = false;
+        stopVoice();
+        const saved = saveToEnv(acc.index, "VOICE_ENABLED", "OFF");
+        const warning = saved ? "" : "\n⚠️ Không lưu được trạng thái vào tệp cấu hình.";
+        await message.reply(`🛑 Đã dừng treo và rời kênh voice. Gõ \`!reconnect\` để treo lại.${warning}`).catch(() => {});
+      }
+
       else if (command === "!reconnect") {
-        let notiMsg;
-        try {
-          notiMsg = await message.reply("🔄 Đang reconnect lại Voice channel...").catch(() => {});
-          isManualDisconnect = true; 
-        
-          await handleReconnect();
-          isManualDisconnect = false;
+        acc.voiceEnabled = true;
+        const saved = saveToEnv(acc.index, "VOICE_ENABLED", "ON");
+        const warning = saved ? "" : "\n⚠️ Không lưu được trạng thái vào tệp cấu hình.";
+        const reply = message.reply(`🔄 Đang vào lại kênh voice…${warning}`).catch(() => {});
+        const connection = await restartVoice(2000);
+        const notification = await reply;
 
-          if (notiMsg) {
-            await notiMsg.edit("✅ Đã kết nối lại Voice thành công!").catch(() => {});
-          }
-
-        } catch (err) {
-          logger(`[RECONNECT COMMAND ERROR] ${err.message}`);
-          isManualDisconnect = false; 
-          
-          if (notiMsg) {
-            await notiMsg.edit("⚠️ Có lỗi xảy ra khi reconnect, vui lòng kiểm tra log!").catch(() => {});
-          }
+        if (notification) {
+          const status = connection && connection === currentConnection
+            ? "✅ Đã kết nối lại kênh voice."
+            : "⏹️ Đã hủy kết nối lại.";
+          await notification.edit(status + warning).catch(() => {});
         }
       }
-
     } catch (err) {
       logger(`[COMMAND ERROR] ${err.message}`);
     }
   });
+
+  if (acc.voiceEnabled) await restartVoice(0);
 }
 
 module.exports = { startAccount };

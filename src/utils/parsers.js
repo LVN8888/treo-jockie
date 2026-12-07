@@ -1,5 +1,4 @@
 module.exports = {
-  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   parseBoolean: (val, def) => {
     if (val === undefined || val === null || val === "") return def;
     const n = String(val).trim().toLowerCase();

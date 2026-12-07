@@ -22,6 +22,7 @@ const accounts = getIndices(raw).map(index => {
     token: raw[`TOKEN${suffix}`],
     guildId: raw[`GUILD_ID${suffix}`],
     voiceChannelId: raw[`VOICE_CHANNEL_ID${suffix}`],
+    voiceEnabled: parseBoolean(raw[`VOICE_ENABLED${suffix}`], true),
     sendChat: parseBoolean(raw[`SEND_CHAT${suffix}`], true),
     intervalMs: parseInterval(raw[`INTERVAL${suffix}`], 11 * 60 * 60 * 1000),
     playlist: raw[`PLAYLIST${suffix}`] || "https://open.spotify.com/playlist/0lBaE5j1bT9nPPRDC4TUkP?si=faf23a5b46844642",
